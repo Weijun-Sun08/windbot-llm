@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Linq;
 using System.IO;
 using System.Net;
 using System.Text;
@@ -17,6 +18,7 @@ namespace WindBot.Game
         private static string Endpoint { get { return CfgStr("endpoint", "http://127.0.0.1:11450/v1/chat/completions"); } }
         private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
         private static Dictionary<string, object> _cfg;
+        private static bool _loggedThink;
         private static Dictionary<string, object> Cfg()
         {
             if (_cfg != null) return _cfg;
@@ -179,6 +181,48 @@ namespace WindBot.Game
             catch { return null; }
         }
 
+        // 「这张卡的几个效果选一个」交给模型（2026-11-22）。
+        // 游戏只给数字 desc，模型看不懂；这里把卡面文本按「●」拆成条目，和选项一一对应后改成文字。
+        // 数量对不上就返回 -1，让调用方走默认（第一个选项）。
+        public static int ChooseOption(GameAI ai, IList<int> options)
+        {
+            try
+            {
+                if (options == null || options.Count == 0) return -1;
+                ClientCard src = null;
+                try
+                {
+                    if (ai != null && ai.Duel != null && ai.Duel.CurrentChainInfo != null && ai.Duel.CurrentChainInfo.Count > 0)
+                        src = ai.Duel.CurrentChainInfo[ai.Duel.CurrentChainInfo.Count - 1].RelatedCard;
+                }
+                catch { }
+                string desc = "";
+                try { if (src != null && src.Data != null) desc = src.Data.Description ?? ""; } catch { }
+                desc = desc.Replace("\r", " ").Replace("\n", " ");
+                // 按 ● 切开；有的卡用「·」或「1.」编号，先只认 ●
+                string[] parts = desc.Split('●');
+                List<string> bullets = new List<string>();
+                for (int i = 1; i < parts.Length; i++)
+                {
+                    string b = parts[i].Trim();
+                    if (b.Length > 90) b = b.Substring(0, 90) + "…";
+                    if (b.Length > 0) bullets.Add(b);
+                }
+                if (bullets.Count != options.Count)
+                {
+                    try { File.AppendAllText("llm.log", DateTime.Now.ToString("HH:mm:ss") + " option mismatch: opts=" + options.Count + " bullets=" + bullets.Count + "\r\n"); } catch { }
+                    return -1;
+                }
+                string head = "「" + (src != null ? NameOf(src) : "这张卡") + "」要选一个效果发动：" + (src != null ? src.Data.Description : "");
+                if (head.Length > 600) head = head.Substring(0, 600) + "…";
+                int pick = Pick(ai, head, bullets, false);
+                if (pick < 0 || pick >= options.Count) return -1;
+                try { File.AppendAllText("llm.log", DateTime.Now.ToString("HH:mm:ss") + " option=" + pick + " " + bullets[pick] + "\r\n"); } catch { }
+                return pick;
+            }
+            catch { return -1; }
+        }
+
         public static IList<ClientCard> ChooseCards(GameAI ai, IList<ClientCard> cards, int min, int max, int hint, bool cancelable)
         {
             try
@@ -186,7 +230,12 @@ namespace WindBot.Game
                 if (cards.Count == 0) return null;
                 if (min <= 0) return null;
                 var labels = new List<string>();
-                foreach (ClientCard card in cards) labels.Add(NameOf(card));
+                // 选卡时带上效果摘要，否则只有卡名，模型分不清同名/长效果的卡（2026-11-22）
+                foreach (ClientCard card in cards)
+                {
+                    string d = DescOf(card, 80);
+                    labels.Add(d.Length > 0 ? NameOf(card) + "（" + d + "）" : NameOf(card));
+                }
                 if (cancelable) labels.Add("取消");
                 StringBuilder sb = new StringBuilder();
                 sb.Append("需要选择 " + min + " 张卡：");
@@ -228,6 +277,8 @@ namespace WindBot.Game
 
         private static readonly List<string> _events = new List<string>();
         private static int _lastMyLp = -1;
+        // 场面描述的字数预算（约 7,000 字 ≈ 5,700 token），超了按「除外→手牌→墓地」顺序砍（2026-11-28）
+        private const int BoardBudget = 7000;
         private static string _deckName = "";
         private static int _lastOpLp = -1;
         private const string LessonsFile = "lessons.md";
@@ -298,7 +349,9 @@ namespace WindBot.Game
                 string path = "decks/" + name + ".md";
                 if (!File.Exists(path)) return "";
                 string text = File.ReadAllText(path);
-                return text.Length > 5000 ? text.Substring(0, 5000) : text;
+                // 2026-11-28：上限提到 1.6 万字。这条提示里还有本局经过和实时场面，
+            // 服务端上下文 20480 token，1.6 万字中文约 9-10K token，留得下场面和历史。
+            return text.Length > 16000 ? text.Substring(0, 16000) : text;
             }
             catch { return ""; }
         }
@@ -397,6 +450,25 @@ namespace WindBot.Game
         }
 
         // 公开区域全量效果：每张截断，总长度封顶，超了优先保留前面的（场上优先）
+
+        // 2026-11-28：同名牌只写一次效果，省 token；按出现顺序保留
+        private static string EffectUnique(IEnumerable<ClientCard> cards, int perCard, int totalMax)
+        {
+            StringBuilder sb = new StringBuilder();
+            HashSet<int> seen = new HashSet<int>();
+            foreach (ClientCard c in cards)
+            {
+                if (c == null) continue;
+                if (!seen.Add(c.Id)) continue;
+                string d = DescOf(c, perCard);
+                if (d.Length == 0) continue;
+                string piece = "【" + NameOf(c) + "】" + d + "；";
+                if (sb.Length + piece.Length > totalMax) break;
+                sb.Append(piece);
+            }
+            return sb.ToString();
+        }
+
         private static string EffectAll(IEnumerable<ClientCard> cards, int perCard, int totalMax)
         {
             StringBuilder sb = new StringBuilder();
@@ -461,18 +533,23 @@ namespace WindBot.Game
             sb.AppendLine("我方场上怪兽：" + ZoneText(my.MonsterZone, true));
             sb.AppendLine("我方魔陷区：" + ZoneText(my.SpellZone, true));
             sb.AppendLine("对方场上怪兽：" + ZoneText(op.MonsterZone, false));
-            sb.AppendLine("对方魔陷区（数量）：" + CountSet(op.SpellZone));
+            sb.AppendLine("对方魔陷区：" + ZoneText(op.SpellZone, false));
+            sb.AppendLine("我方场上效果：" + EffectAll(my.MonsterZone.Concat(my.SpellZone), 140, 4000));
+            sb.AppendLine("对方场上效果：" + EffectAll(FaceupOnly(op.MonsterZone).Concat(FaceupOnly(op.SpellZone)), 140, 4000));
             sb.AppendLine("我方墓地：" + NamesOf(my.Graveyard));
-            sb.AppendLine("我方墓地效果：" + EffectAll(my.Graveyard, 50, 900));
+            string gvMy = EffectAll(my.Graveyard, 120, 4000);
+              sb.AppendLine("我方墓地效果：" + (sb.Length + gvMy.Length < BoardBudget ? gvMy : EffectAll(my.Graveyard, 60, 1500)));
             sb.AppendLine("对方墓地：" + NamesOf(op.Graveyard));
-            sb.AppendLine("对方墓地效果：" + EffectAll(op.Graveyard, 50, 900));
+            string gvOp = EffectAll(op.Graveyard, 120, 4000);
+              sb.AppendLine("对方墓地效果：" + (sb.Length + gvOp.Length < BoardBudget ? gvOp : EffectAll(op.Graveyard, 60, 1500)));
             sb.AppendLine("我方除外：" + NamesOf(my.Banished) + "；对方除外：" + NamesOf(op.Banished));
-            sb.AppendLine("我方除外效果：" + EffectAll(my.Banished, 45, 500));
-            sb.AppendLine("对方除外效果：" + EffectAll(op.Banished, 45, 500));
+            // 2026-11-28：版面超预算时，先砍除外区效果（主人指定顺序：除外 → 手牌 → 墓地）
+            string banEff = "我方除外效果：" + EffectAll(my.Banished, 100, 1800) + "\n"
+                          + "对方除外效果：" + EffectAll(op.Banished, 100, 1800) + "\n";
+            if (sb.Length + banEff.Length < BoardBudget) sb.Append(banEff);
             sb.AppendLine("卡组剩余：我 " + my.Deck.Count + " / 对方 " + op.Deck.Count + "；额外：我 " + my.ExtraDeck.Count + " / 对方 " + op.ExtraDeck.Count);
-            sb.AppendLine("手牌效果：" + EffectAll(my.Hand, 55, 900));
-            sb.AppendLine("我方场上效果：" + EffectAll(my.MonsterZone, 55, 700) + EffectAll(my.SpellZone, 55, 600));
-            sb.AppendLine("对方场上效果：" + EffectAll(FaceupOnly(op.MonsterZone), 55, 700));
+            string handEff = "手牌效果：" + EffectAll(my.Hand, 120, 2200);
+            if (sb.Length + handEff.Length < BoardBudget) sb.AppendLine(handEff);
             try { string chain = ChainText(ai); if (chain.Length > 0) sb.AppendLine("当前连锁：" + chain); } catch { }
             sb.AppendLine("对方手牌 " + op.Hand.Count + " 张。");
             return sb.ToString();
@@ -622,18 +699,39 @@ namespace WindBot.Game
                 payload["top_p"] = 0.9;
                 payload["max_tokens"] = maxTokens;
                 payload["stream"] = false;
+                // 思考模式：llm.json 里写 "think": true 才开（2026-11-22）
+                // 开思考后每次决策变慢（几秒→十几秒），但复杂局面的判断会好一些。
+                bool think = false;
+                try { object tv; think = Cfg().TryGetValue("think", out tv) && tv != null && tv.ToString().ToLower() == "true"; } catch { }
+                // 第一次请求时把生效配置写进日志，方便确认到底读没读到（2026-11-22）
+                if (!_loggedThink)
+                {
+                    _loggedThink = true;
+                    try { File.AppendAllText("llm.log", DateTime.Now.ToString("HH:mm:ss") + " think=" + think + " cfgKeys=" + string.Join(",", new List<string>(Cfg().Keys)) + "\r\n"); } catch { }
+                }
+                if (think)
+                {
+                    payload["chat_template_kwargs"] = new Dictionary<string, object> { { "enable_thinking", true } };
+                    // 思考一次动辄上千 token，给少了答案会被截掉（content 为空），
+                    // 表现为「反应很快但乱来」。这里留足空间（2026-11-22）。
+                    payload["max_tokens"] = maxTokens + 1500;
+                }
                 payload["messages"] = new object[]
                 {
                     new Dictionary<string, object> { { "role", "system" }, { "content", system + "\n\n" + Playbook() + "\n\n" + (deckKnowledge ?? "") } },
-                    new Dictionary<string, object> { { "role", "user" }, { "content", user + "\n/no_think" } }
+                    // /no_think 是 Qwen3 的「别思考」文本指令，优先级高于 enable_thinking。
+                    // 开思考时必须去掉，否则等于一直关着思考（2026-11-22 抓包确认）。
+                    new Dictionary<string, object> { { "role", "user" }, { "content", user + (think ? "" : "\n/no_think") } }
                 };
 
                 byte[] body = Encoding.UTF8.GetBytes(Json.Serialize(payload));
                 HttpWebRequest req = (HttpWebRequest)WebRequest.Create(Endpoint);
                 req.Method = "POST";
                 req.ContentType = "application/json";
-                req.Timeout = 30000;
-                req.ReadWriteTimeout = 30000;
+                // 开思考时单次决策会慢很多，超时放宽（2026-11-22）
+                int to = think ? 90000 : 30000;
+                req.Timeout = to;
+                req.ReadWriteTimeout = to;
                 req.ContentLength = body.Length;
                 string apiKey = CfgStr("api_key", "");
                 if (apiKey.Length > 0) req.Headers["Authorization"] = "Bearer " + apiKey;
@@ -650,8 +748,14 @@ namespace WindBot.Game
                     Dictionary<string, object> message = first["message"] as Dictionary<string, object>;
                     if (message == null) return null;
                     string content = message.ContainsKey("content") ? message["content"] as string : null;
-                    if (string.IsNullOrEmpty(content) && message.ContainsKey("reasoning_content"))
+                    // 开思考时绝不拿 reasoning_content 当答案：那是思考过程，里面也有数字，
+                    // 会被 ExtractNumber 抓成错误编号（2026-11-22）。
+                    if (!think && string.IsNullOrEmpty(content) && message.ContainsKey("reasoning_content"))
                         content = message["reasoning_content"] as string;
+                    if (think && string.IsNullOrEmpty(content))
+                    {
+                        try { File.AppendAllText("llm.log", DateTime.Now.ToString("HH:mm:ss") + " think-empty (token 不够)\r\n"); } catch { }
+                    }
                     return content;
                 }
             }
