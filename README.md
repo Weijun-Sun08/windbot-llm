@@ -105,6 +105,9 @@ WindBot.exe "127.0.0.1" 7911 "AI#Yingcai" "Yingcai" 0 0 0 0
 
 没有执行器时，模型只能在「通用选项」里挑，看起来像在打牌，实际上打不出这套牌的强度 —— 这是设计上的取舍，不是 bug。
 
+直接可用的骨架：`docs/executor-template.cs`（复制改名，填卡号，编译即可）。
+里面留了 `OnSelectCard` / `OnSelectOption` / `OnSelectPosition` / `OnSelectAttackTarget` 四个常用回调，返回 null（或 -1/0）表示交给默认逻辑，所以可以先只写你确定的那几条。
+
 ## 已知限制
 
 ```
