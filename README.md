@@ -77,6 +77,34 @@ WindBot.exe "127.0.0.1" 7911 "AI#Yingcai" "Yingcai" 0 0 0 0
 4. 放一份 AI_YourDeck.ydk 到 Decks/
 ```
 
+## 没有执行器的卡组：要自己写脚本
+
+**这是最容易踩的坑。** 光有 `Decks/<卡组名>.md` 不够 —— WindBot 的每个回调（召唤谁、选哪个效果、解放哪只）都要有人回答，没有执行器时它只会走 `DefaultExecutor` 的通用逻辑，结果通常是：
+
+```
+· 本家检索/特招全不发，因为它不知道哪张是关键卡
+· 上级召唤素材乱选，把核心怪解放掉
+· 额外区乱放，因为不知道终端的出场条件
+· 墓地/除外区回收不选本家，回收链断掉
+```
+
+所以要支持一套新卡组，**必须自己写一个执行器**（参考 `Game/AI/Executors/DracotailMaidExecutor.cs`）：
+
+```
+① 继承 DefaultExecutor，打 [Deck("卡组名", "AI_卡组名")] 标记
+② 覆写这几个回调，按你的卡组逻辑回答：
+     OnSelectSum      选素材 / 融合 / 同调 / 连接素材
+     OnSelectCard     检索、回收、cost
+     OnSelectEffect   多个效果里选哪个
+     OnSelectChain    要不要连锁
+     OnSelectPosition 攻击/守备
+     OnSelectYesNo    是否发动
+③ 编译后把 WindBot.exe 换掉；执行器是按 Deck 名注册的，不用改配置
+④ 用 llm.log 对局复盘，看哪一步它选错了，回来改这个文件
+```
+
+没有执行器时，模型只能在「通用选项」里挑，看起来像在打牌，实际上打不出这套牌的强度 —— 这是设计上的取舍，不是 bug。
+
 ## 已知限制
 
 ```
